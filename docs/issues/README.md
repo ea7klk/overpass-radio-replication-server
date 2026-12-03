@@ -1,239 +1,249 @@
-# Work issues — incremental filtered replication
+# PostGIS-backed filtered OSM service — plan
 
-Status of everything in this directory: **proposed, not implemented.**
-Written 2026-12-03 against `main` @ `a2acb5c`.
+Status: **proposed, not implemented.** Written 2026-12-03 against `main` @
+`81cbc92`, replacing the earlier Overpass-incremental plan (issues #1–#9,
+closed as superseded).
 
-Each numbered file is a self-contained work brief: context, required behaviour,
-exact files and functions, acceptance criteria, and the commands that prove it.
-An implementer with no prior conversation should be able to execute one issue
-without re-deriving the design. Update the `Status:` line of the issue you work
-on, and put the verification evidence there — not in a chat log.
+Each numbered brief is self-contained: context, required behaviour, files,
+acceptance criteria, verification. Update the `Status:` line as you work and
+record evidence in the issue, not in a chat log.
 
-## Problem being solved
+## What is being built
 
-The pipeline currently rebuilds the filtered database from the full Planet PBF
-on every CronJob run. Each run pays:
-
-- a full 93.4 GiB PBF rewrite by `pyosmium-up-to-date` through a temp file
-  (`mktemp` in `osmium/tools/pyosmium_up_to_date.py`, line 117, then
-  `os.replace` at line 148) — peak disk usage is planet + temp ≈ 187 GiB;
-- a full `osmium tags-filter` pass over the same 93.4 GiB;
-- a full Overpass import into the inactive slot.
-
-Measured on the 2026-12-03 08:00Z run:
-
-- 767 minute diffs downloaded, 35.9 MiB total, in 69 s (`08:00:57`–`08:02:06`);
-- merge of those diffs into the PBF took `08:02:06`–`~08:38` (36 min);
-- temp file reached 73.1 GiB at `08:29Z` with 83 GiB free on `/dev/md2`.
-
-The disk cost is proportional to the size of the planet, not to the size of the
-change. The 767 diffs that actually mattered were 35.9 MiB. At the observed
-rate that is ~67 MiB/day, so a month of raw diffs is ~2 GB against a 93.4 GiB
-rewrite per run.
-
-The repository already contains the incremental machinery
-(`minute_worker.py`, `osc_filter.py`, `dependency_worker.py`,
-`replicator.apply_with_official_helper`, `docker/replicator/apply-minute.sh`,
-`docker/replicator/entrypoint.sh` worker modes). It was never deployed:
-`git log -S WORKER_MODE -- fleet` is empty, and `fleet/` contains only the
-CronJob plus the two API Deployments. It went dormant on 2026-09-18 in
-`e584bc7` ("Replace replication worker with scheduled Planet rebuilds").
-
-The issues below revive it, close two correctness gaps that the full-planet
-path used to hide, remove external queries entirely, and turn the periodic
-rebuild into an operator-initiated repair.
-
-## Target architecture
+Replace the Overpass database and API with a PostGIS database served by a small
+Overpass-QL-compatible shim, keeping the existing public contract at
+`https://overpass.ea7klk.es`.
 
 ```
-planet.osm.org minute/          (unfiltered diffs, ~67 MiB/day, the only feed)
-        │
-        ├──────────────────────────────► planet PVC
-        │                                planet.osm.pbf   <- ONE payload, never
-        │                                 │                  downloaded on a
-        │                                 │                  schedule
-        │                                 ▼
-        │                            pyosmium-up-to-date (continuous, no history)
-        │                                 │
-        ▼                                 │
-minute-filter Deployment                  │ reference for closure
-  minute_worker.py                        │
-  osc_filter.py                           │
-        │                                 │
-        │  filtered replica               │
-        ▼                                 │
-  filtered PVC                            │
-  replica/<AAA>/<BBB>/<CCC>.osc.gz        │
-  replica/replicate_id                    │
-        │                                 │
-        ├──────────────► dependency resolver (local `osmium getid -r`)
-        │                    applies closure OSC via update_from_dir
-        ▼
-  applier sidecar in each API pod
-  (apply_osc_to_db.sh -> update_from_dir)
+planet.osm.org minute/            one feed, ~68 MB/day compressed
         │
         ▼
-  db/<slot>/replicate_id   (per-slot cursor)
-
-NO CronJob. NO scheduled re-filter. NO external Overpass queries.
-Repair is an operator action (#7), not a schedule.
+  ingest (single writer, one cursor)
+        │
+        ├──► planet PBF  (single payload, updated in batches)
+        │        ▲
+        │        │ read-only lookups
+        ├──► PostGIS DB (updated every minute)
+        │        │
+        │        └── reference resolution: retained rows -> recent_object -> PBF
+        ▼
+  pending-queue ──► closure resolver ──► PostGIS
+        │
+        ▼
+  shim /api/interpreter ──► IngressRoute ──► overpass.ea7klk.es
 ```
 
-The planet PBF is now load-bearing: it is the only reference the system has.
-That is why #9 exists — one payload, and the database never ahead of it.
+Nothing queries a third party. Nothing is rebuilt on a schedule. Recovery is a
+manual, documented action.
 
-Three invariants the design must preserve:
+## The ordering problem, and why it drives the design
 
-1. **Closure.** The database must contain every node/way/relation referenced by
-   a retained root, transitively. `osmium tags-filter` guaranteed this
-   implicitly; the incremental path has to do it explicitly (#1, #2, #4).
-2. **Contiguity.** The replica directory must hold every file between the
-   lowest slot cursor and the published cursor. Pruning must respect the
-   minimum cursor, not the maximum (#3).
-3. **Reference ordering.** `db_sequence <= pbf_sequence`, always (#9). A
-   reference behind the database answers questions about the past and writes
-   stale geometry that nothing will ever correct.
+A PBF is a sorted, re-encoded container. Updating it means a full rewrite:
+`pyosmium-up-to-date` writes `mktemp(suffix='-'+fname)` and `os.replace`s it
+(`osmium/tools/pyosmium_up_to_date.py` lines 117 and 148). On the current
+93.4 GiB payload that is ~93 GiB read + ~93 GiB written per invocation, measured
+at ~2.7 GB/min → roughly 35 minutes per update.
 
-## Current state, verified 2026-12-03
+So the PBF **cannot** be updated per minute. At 1440 updates/day it would be
+~134 TB of write volume daily.
 
-Checked with `kubectl` against namespace `overpass-radio` on `spainip-k3s`:
+Therefore:
 
-- CronJob `overpass-radio-replication`, schedule `0 */4 * * *`, last runs:
-  `29937300` Complete (60 m), `29937540` Failed, `29937780` Failed,
-  `29938020` Running (started 08:00:48Z).
-- Node had `DiskPressure=True` until `08:11:50Z`; now `False`.
-  Jobs `29937540` and `29937780` failed with `BackoffLimitExceeded` and their
-  pods are gone, so the exact container error is unrecoverable from the API.
-- Active slot is `blue`; `db/blue` is 29 GB, has `osm3s_osm_base` socket and
-  `osm_base_version` containing only `\n` (no data version).
-- `db/blue/replicate_id` **does not exist**. `db/blue/augmented_diffs/` does
-  not exist (created by `apply_osc_to_db.sh` on first run).
-- The API answers `[out:json];node(1);out;` with `"timestamp_osm_base": ""`,
-  consistent with the missing data version.
-- No `catalog.json` anywhere under `/srv/overpass-radio`.
-- The filtered PVC contains only `pota_filtered.osm.pbf` (57 MB).
-  The replica directory does not exist.
-- PVC sizes: planet 220Gi (in use ~160 G), filtered 25Gi, databases 100Gi,
-  state 5Gi. All on `/dev/md2`, 436 G total.
-- `/opt/overpass/bin/` contains `apply_osc_to_db.sh`, `update_from_dir`,
-  `update_database`, `migrate_database`.
-- `dispatcher --show-dir` **ignores `--db-dir`** in this image and resolves from
-  `OVERPASS_DB_DIR`. Verified: the pod env has
-  `OVERPASS_DB_DIR=/srv/overpass-radio/db/live` (baked in the Dockerfile), and
-  `OVERPASS_DB_DIR=/srv/overpass-radio/db/blue dispatcher --show-dir` prints
-  `/srv/overpass-radio/db/blue/`. This is load-bearing for issue 0005.
-- Local test baseline: `python3 -m unittest discover -s tests` → 47 tests, OK,
-  with `lxml` installed and `osmium` **not** installed.
+- the **database** is updated every minute;
+- the **PBF** is updated in batches (default: every 6 hours);
+- the PBF is consequently **behind** the database between batches.
 
-## Issue graph
+That inverts the ordering rule from the previous plan (`db_sequence <=
+pbf_sequence`). The new rule is:
 
-Mirrored as native GitHub dependencies (`addBlockedBy`). If this table and the
-issues disagree, the issues are right.
+> The PBF may lag the database, but every object changed within that lag window
+> must be readable from somewhere fresher than the PBF.
 
-| Issue | Blocked by | Blocks |
-| --- | --- | --- |
-| #1 reference closure | — | #4 |
-| #2 orphan collection | — | #4 |
-| #3 replica contract | — | #4, #5, #6, #8, #9 |
-| #4 filter + local resolver | #1, #2, #3, #6, #9 | #7 |
-| #5 applier sidecar | #3 | #6, #7, #8 |
-| #6 bootstrap | #3, #5, #9 | #4, #7 |
-| #7 on-demand repair | #4, #5, #6, #9 | #8 |
-| #8 status + runbook | #3, #5, #7, #9 | — |
-| #9 reference integrity gate | #3 | #4, #6, #7, #8 |
+That "somewhere" is `recent_object` (#11): every object touched by any diff is
+stored, regardless of whether it is retained, for a retention period that must
+exceed the PBF batch interval. Resolution order is therefore
+**retained tables → `recent_object` → PBF**. This is why the design is correct
+even though the PBF lags.
 
-Topological order:
+## Why PostGIS rather than Overpass
+
+Measured, not asserted.
+
+**The current database is 99% index.** On the live blue/green slot:
 
 ```
-wave 1   #1  #2  #3              independent, parallel
-wave 2   #5  #9                 need #3
-wave 3   #6                     needs #3, #5, #9
-wave 4   #4                     needs #1, #2, #3, #6, #9
-wave 5   #7                     needs #4, #5, #6, #9
-wave 6   #8                     needs #3, #5, #7, #9
+nodes.map      25.5 GB      all .bin files   ~0.3 GB
+ways.map        4.4 GB      everything else  ~0.1 GB
+relations.map  76.5 MB      ------
+                 30.0 GB total, 29.9 GB of which is .map
 ```
 
-Edges that are easy to misread:
+And `.map` size is driven by ID space, not data. Same object count, different
+ID spread, measured on Overpass 0.7.62.11:
 
-- **#6 blocks #4** only for live enablement. #4 can be built and deployed with
-  `MINUTE_FILTER_ENABLED=0` before a baseline exists; it cannot be *closed*,
-  because its acceptance criteria need a bootstrapped catalog and cursor.
-- **#1 and #2 are unordered against each other** but share the catalog state
-  shape (`pending` from #1, refcounts from #2). Land them in either order, in
-  one branch, or agree the schema in one thread on #1 before starting #2.
-- **#9 blocks #4 and #7** because both read the reference. It does *not* block
-  #5, which writes the database the gate reads.
+```
+20,000 nodes, contiguous ids   -> nodes.map =   262,144 bytes
+20,000 nodes, stride 100,000   -> nodes.map = 5,242,880,000 bytes
+```
 
-#1 and #2 are prerequisites, not follow-ups. With the periodic re-filter gone,
-a closure bug is permanent rather than self-healing.
+**Dependency fanout is trivially low.** Measured over the whole filtered
+extract:
 
-## Rollout
+```
+ways                 153,802
+way-node references  5,345,631
+distinct nodes       5,267,754   mean fanout 1.015
+fanout == 1          5,219,362   (99.1%)
+fanout >= 10               661
+fanout >= 100               21
+```
 
-1. Merge #1–#3. No behaviour change in the cluster; tests only.
-2. Rehearse #5 on `db/staging` with `OVERPASS_APPLIER_ENABLED=0` in the live
-   pods. Prove `update_from_dir` can advance a DB built from the current
-   filtered PBF and that `replicate_id` advances. The versionless-database
-   answer decides whether #6 takes its alternate branch.
-3. Merge #9 and confirm the integrity check passes against the current single
-   payload.
-4. Run #6 bootstrap once: build the catalog, seed `replicate_id` for both slots,
-   create the replica directory, assert the ordering precondition.
-5. Deploy #4 with the filter **paused** (`MINUTE_FILTER_ENABLED=0` or replicas
-   0). Verify config loads and the resolver idles cleanly with no egress.
-6. Enable the filter. Watch `state/replica-status.json` until `published`
-   reaches upstream and stops moving.
-7. Enable the applier on the active slot. Verify queries reflect a known change
-   and `db/<slot>/replicate_id` advances.
-8. Enable the applier on the standby slot.
-9. Remove the CronJob and apply #7's repair Job manifest by hand, once, to prove
-   it works. Do not schedule it.
+A node move therefore rebuilds one way in 99.1% of cases. Materialised geometry
+is cheap here, which is the opposite of the usual PostGIS-vs-Overpass advice.
 
-Rollback at any stage: scale the filter and resolver Deployments to 0, set
-`OVERPASS_APPLIER_ENABLED=0`, restart the API pods. Until step 9 the existing
-CronJob is untouched and remains a working fallback. After step 9 the fallback
-is #7 mode A.
+**Measured on real data** (PostGIS 3.4, 20,000 real ways, 324,000 real nodes
+loaded from the filtered extract):
 
-## Decisions — settled
+```
+build 20,000 way geometries                 833 ms
+move 500 nodes -> 468 affected ways:
+    reverse-index lookup                     72 ms
+    recompute affected geometry             235 ms
+gap detection over 332,712 edges            172 ms
+orphan detection                            104 ms
+serving query (bbox + centre, GIST)         2.4 ms
+```
 
-These are no longer open; the issues implement them.
+**And it deletes most of the machinery:** no `replicate_id`, no
+`apply_osc_to_db.sh`, no `update_from_dir`, no dispatcher socket, no
+`OVERPASS_DB_DIR` resolution trap, no blue/green slot cutover for updates. A
+failed batch rolls back in a transaction instead of stalling a cursor.
 
-1. **Dependency source: local planet PBF.** Decided. External Overpass queries
-   are removed, not merely made optional (#4). Measured load is ~77 references
-   per day across ~6 radio edits, all resolvable locally in milliseconds. The
-   cost is losing an independent second opinion on catalog correctness, which is
-   why #1 and #2 are prerequisites.
-2. **No scheduled repair, no scheduled planet swap.** Decided (#7). A fresh dump
-   has no sequence number, so swapping one in puts the reference behind the
-   database and writes stale geometry that nothing repairs once the re-filter is
-   gone.
-3. **One planet payload on disk at rest.** Decided (#7, enforced by #9). Mode B
-   deletes before it downloads. During any PBF merge there are transiently two
-   files because pyosmium uses `mktemp` + `os.replace`; that is a property of the
-   file format, not a retained copy, and it needs ~190 GiB peak.
-4. **Planet PVC is required.** It is the only reference. 220 GiB stands.
-5. **Standby maintenance: apply minutes to both slots continuously.** A stale
-   standby is a slow cutover, not a serving risk, but a standby that must first
-   replay a week of diffs is worse than one that is current.
+## Consumer contract that must be preserved
 
-## Decisions still open
+Traced both consumers. There are two, both posting Overpass QL to
+`/api/interpreter`.
 
-1. **Transient 2× disk during merges.** Accept it, or stop updating the PBF
-   altogether? Recommendation: accept and budget; the alternative contradicts
-   continuous reference maintenance. Flagged in #7.
-2. **Replica retention.** Default: prune below `min(cursors) - 60` files and keep
-   a 7-day floor for short-gap repair without re-downloading. 7 days ≈ 460 MiB.
-3. **Whether mode B falls back to the retained replica window** for gaps shorter
-   than retention, instead of a full re-download. Recommendation: yes — it avoids
-   deleting the payload for a short outage.
+`hamradiomap` (browser JS), from `hamradiomap-settings`:
+
+```json
+"overpassUrl": "https://overpass.ea7klk.es/api/interpreter",
+"allowedTagKeys": [11 keys, all communication:amateur_radio:*],
+"maxBboxAreaKm2": 50000000, "maxElements": 4000
+```
+
+and its query builder emits exactly:
+
+```
+[out:json][timeout:25];
+(
+  nwr["communication:amateur_radio:pota"](s,w,n,e);
+  ...one line per selected key...
+);
+out count;          or          out center tags;
+```
+
+`pota-api` (Fusio adapter at `api.spainip.es/v1/overpass/interpreter`) was
+observed sending `node(s,w,n,e); out 3;`.
+
+So the shim needs bbox + tag match, `out count`, `out center tags`, `out body`,
+and `out` with an explicit limit. No recursion, no `around`, no regex, no set
+arithmetic. That is a small, bounded surface — but it is a surface the shim must
+match exactly, including the JSON envelope, because the map checks
+`Array.isArray(data.elements)`.
+
+## Issues
+
+| # | Title | Blocked by | Blocks |
+| --- | --- | --- | --- |
+| #10 | PostGIS schema and minute ingest | — | #11, #12, #13, #14, #16, #17 |
+| #11 | Reference resolution and completeness guarantees | #10 | #14, #15 |
+| #12 | Planet PBF maintainer | #10 | #15, #17 |
+| #13 | Overpass-compatible query shim | #10 | #17, #18 |
+| #14 | Bootstrap and initial load | #10, #11 | #15, #18 |
+| #15 | Recovery: manual PBF re-download and rebuild | #11, #12, #14 | — |
+| #16 | Deploy the PostGIS stack in `overpass-radio` | #10 | #18 |
+| #17 | Status command and runbook | #10, #12, #13 | #18 |
+| #18 | Cut over and decommission Overpass | #13, #14, #16, #17 | — |
+
+```
+wave 1   #10
+wave 2   #11  #12  #13  #16
+wave 3   #14
+wave 4   #15  #17
+wave 5   #18
+```
+
+## Settled decisions
+
+1. **PostGIS is the system of record.** Not a mirror, not a cache.
+2. **One ingest writer, one cursor.** Fetch each minute diff once, apply to the
+   DB, record touched objects, and hand the same diff to the PBF maintainer.
+   Two independent consumers of the same feed would double the downloads and
+   destroy ordering guarantees.
+3. **The PBF is batched, not minute-updated.** It cannot be otherwise; see
+   above.
+4. **`recent_object` covers the PBF lag.** Retention must exceed the batch
+   interval with margin. Default: 6 h batch, 7 day retention (~500 MB).
+5. **Dependency resolution is local**, order: retained → `recent_object` → PBF.
+   No external Overpass, ever.
+6. **One payload on disk at rest.** A manual re-download deletes before it
+   downloads. Transient 2× during a PBF rewrite is unavoidable and budgeted.
+7. **Recovery is manual and documented**, never scheduled.
+8. **Geometry is materialised, with a completeness guard.** See #11 — this is
+   the single most dangerous detail in the design.
+
+## Open decisions for the owner
+
+1. **PBF batch interval.** Default 6 h. Every hour would mean ~35 min of every
+   hour spent rewriting 93 GB. Daily would widen the `recent_object` window and
+   the post-crash replay. 6 h is the compromise.
+2. **Relations.** Roots include 6,126 relations, some with up to 20 members.
+   Default: store members and compute centroid/bbox on write. Alternative:
+   materialise full relation geometry with `ST_Collect`, which is heavier and
+   needs member geometry to exist first.
+3. **Retention of `recent_object`.** Default 7 days. Recovery after a manual
+   re-download of a 10-day-old dump may need 14 days to cover the gap. Make it
+   configurable and set it to 14 days if you plan to recover that way.
+4. **Whether the PBF stays at all.** It is needed only for first-sight
+   resolution and recovery. If `recent_object` retention were made very long,
+   the PBF could be dropped — but then a corrupt DB has no independent source.
+   Recommendation: keep it.
+5. **Decommissioning timeline.** Overpass stays running until #18 proves the
+   shim under real traffic.
+
+## Current cluster state (verified 2026-12-03 13:50Z)
+
+Facts the plan depends on:
+
+- `overpass-radio` namespace, node `spainip-k3s`, `/dev/md2` 436 GB with 147 GB
+  free.
+- PVCs: planet 220Gi (~160 GB used), filtered 25Gi, databases 100Gi (~30 GB
+  used), state 5Gi.
+- IngressRoute `overpass-radio` routes `Host(overpass.ea7klk.es)` →
+  Service `overpass:80`, TLS via `acmeresolver`. The shim must take over that
+  Service name, or the IngressRoute must change; #18 decides.
+- No Postgres operator in the cluster. Existing databases are plain
+  StatefulSets running `postgis/postgis:16-3.4` with `local-path` PVCs
+  (`myota-test/myota-geo-postgres` is the pattern). #16 copies it.
+- Default StorageClass `local-path` has `reclaimPolicy: Delete`;
+  `retained-local-path` exists and has `Retain`. **Use `retained-local-path` for
+  the database PVC** — a mistaken PVC delete must not destroy the system of
+  record.
+- PostGIS 3.4.3 verified working in this cluster.
+- **The current Overpass service is degraded right now:** the active slot
+  answers queries but reports `"timestamp_osm_base": ""`, and the green pod's
+  database was retired by its own loop after the 12:00Z rebuild. The API still
+  returns 200, so the shim's compatibility tests must assert on `elements`
+  content, not just status codes.
 
 ## Constraints for every issue
 
-- Do not modify or delete the active database to test something. Use
-  `db/staging` or a scratch directory.
-- Do not commit secrets. `secrets/` and `*.apikey` at the workspace root are
-  out of scope.
-- `fleet/overpass-radio/workloads.yaml` already carries an uncommitted
+- Do not touch the live Overpass path until #18. It is still serving
+  `overpass.ea7klk.es`.
+- Do not test against the production database. Use a scratch pod and a scratch
+  database.
+- `fleet/overpass-radio/workloads.yaml` carries an uncommitted
   `ttlSecondsAfterFinished: 3600` change from the 2026-12-03 DiskPressure
-  incident. Preserve it; do not revert or reformat that file wholesale.
-- Keep `python -m unittest discover -s tests -v` green. It runs without
-  `osmium` installed; do not add imports of `osmium` to modules under test.
+  incident. Preserve it.
+- Keep `python -m unittest discover -s tests -v` green.
