@@ -1,6 +1,8 @@
 # 0019 — Shrink the Overpass database with lz4 map compression
 
-- Status: **applying now** (operational step done manually; code change pending image build)
+- Status: **operational step COMPLETE 2026-12-03 17:06Z.** Code change committed
+  (`fac2475`); image build and deploy still pending, so the CronJob stays
+  suspended until it ships.
 - Blocked by: —
 - Blocks: —
 - Risk: medium — requires a full reimport and a cutover, and is silently undone by any later uncompressed rebuild
@@ -144,6 +146,45 @@ Until (2) is deployed, the CronJob **must stay suspended**, or it will undo (1).
 
 Steps 2 and 6 use the existing marker protocol from
 `docker/overpass/entrypoint.sh`; do not shortcut it.
+
+## Result (2026-12-03)
+
+Applied to the live system.
+
+```
+before   green slot   29 GB
+after    blue slot   3.8 GB      (7.6x smaller)
+node PVC 264 G used -> 240 G used, 175 G free
+import time 92 s (1.26 GB XML -> compressed DB)
+```
+
+Files after:
+
+```
+nodes.map       3,193,831,424
+ways.map          549,814,272
+relations.map       9,568,256
+nodes.bin          60,850,176
+```
+
+Data verified identical to the uncompressed database before retirement:
+
+```
+                       compressed (blue)   uncompressed (green, live)
+DE bbox (50.9..51.0)   5 relations         5 relations
+wide bbox 35..60N      887 total           887 total
+                       (2 nodes, 446 ways, 439 relations)
+```
+
+The map compression does not surface as lz4 frame magic at a fixed offset;
+Overpass uses its own block encoding and pads empty blocks with `0xff`.
+Attempting to detect it by scanning for `04224d18` gives a false negative.
+The size delta is the reliable signal.
+
+`osm3s.timestamp_osm_base` is still empty. That is **pre-existing**, not a
+regression: the import path has never passed `--version=`, so the database has
+no recorded data version. Out of scope here; noted because it makes the
+`osm_base` field useless for freshness checks.
 
 ## Acceptance criteria
 
