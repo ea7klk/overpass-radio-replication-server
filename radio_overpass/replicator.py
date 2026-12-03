@@ -837,6 +837,31 @@ def log_overpass_update_diagnostics(stderr: str | None) -> None:
         )
 
 
+MAP_COMPRESSION_METHODS = ("no", "gz", "lz4")
+
+
+def map_compression_method(config: dict[str, Any]) -> str | None:
+    """Return the validated --map-compression-method value, or None when unset.
+
+    Overpass fixes the compression method at import time and records it in the
+    database; the only way to change it afterwards is a full reimport. A typo
+    here would otherwise surface as an update_database failure minutes into an
+    import, so it is validated before the command is built.
+
+    Only update_database accepts this flag. update_from_dir rejects it, and
+    reads the method from the database instead.
+    """
+    value = config.get("map_compression_method")
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or value not in MAP_COMPRESSION_METHODS:
+        raise ValueError(
+            f"map_compression_method must be one of {MAP_COMPRESSION_METHODS}, "
+            f"got {value!r}"
+        )
+    return value
+
+
 def update_database(
     config: dict[str, Any],
     osc_path: Path,
@@ -1006,6 +1031,9 @@ def _update_database(
         command = [update_binary, f"--db-dir={db_dir}"]
         if config.get("meta_mode"):
             command.append(config["meta_mode"])
+        compression = map_compression_method(config)
+        if compression is not None:
+            command.append(f"--map-compression-method={compression}")
         LOG.info(
             "%s",
             light_blue_console(

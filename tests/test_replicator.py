@@ -564,3 +564,45 @@ compute_geometry: Way 1206978494 used in relation 6791194 not found.
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MapCompressionMethodTests(unittest.TestCase):
+    def test_unset_returns_none(self) -> None:
+        from radio_overpass import replicator
+
+        self.assertIsNone(replicator.map_compression_method({}))
+        self.assertIsNone(replicator.map_compression_method({"map_compression_method": ""}))
+
+    def test_accepts_supported_methods(self) -> None:
+        from radio_overpass import replicator
+
+        for value in ("no", "gz", "lz4"):
+            self.assertEqual(
+                replicator.map_compression_method({"map_compression_method": value}),
+                value,
+            )
+
+    def test_rejects_unknown_method(self) -> None:
+        from radio_overpass import replicator
+
+        with self.assertRaises(ValueError):
+            replicator.map_compression_method({"map_compression_method": "zstd"})
+
+    def test_shipped_configs_enable_lz4(self) -> None:
+        """Every deployed config must agree, or a rebuild silently changes size."""
+        import json
+        from pathlib import Path
+        import re
+
+        root = Path(__file__).resolve().parent.parent
+        for name in ("docker/replicator/config.json", "config.example.json"):
+            data = json.loads((root / name).read_text(encoding="utf-8"))
+            self.assertEqual(data.get("map_compression_method"), "lz4", name)
+
+        manifest = (root / "fleet/overpass-radio/configmap.yaml").read_text(encoding="utf-8")
+        match = re.search(r"overpass-radio\.json: \|\n(.*?)(?=\n---|\Z)", manifest, re.S)
+        assert match is not None
+        block = "\n".join(
+            line[4:] for line in match.group(1).splitlines() if line.strip()
+        )
+        self.assertEqual(json.loads(block).get("map_compression_method"), "lz4")

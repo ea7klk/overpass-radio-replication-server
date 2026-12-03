@@ -18,5 +18,6 @@
   "cutover_timeout_seconds": 1800,
   "retry_seconds": 15,
   "tag_key_prefix": "communication:amateur_radio",
-  "meta_mode": "--meta=no"
+  "meta_mode": "--meta=no",
+  "map_compression_method": "lz4"
 }
