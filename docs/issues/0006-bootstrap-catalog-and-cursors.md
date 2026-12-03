@@ -1,7 +1,7 @@
 # 0006 — Bootstrap catalog, cursors, and the replica baseline
 
 - Status: proposed
-- Blocked by: #3, #5
+- Blocked by: #3, #5, #9
 - Blocks: #4, #7
 - Risk: medium — a wrong cursor either replays weeks of diffs or silently skips
   them
@@ -32,9 +32,13 @@ establish, consistently:
 ## What to build
 
 A one-shot job, `overpass-radio-bootstrap`, that runs in the replicator image
-with the `filtered`, `databases`, and `state` PVCs mounted. It must be
+with the `filtered`, `databases`, `planet`, and `state` PVCs mounted. It must be
 idempotent, refuse to clobber existing state without `--force`, and support
 `--dry-run` that prints the plan and writes nothing.
+
+This is a one-time implementation step, not a recurring job. It exists to move
+from the current full-rebuild pipeline to the incremental one exactly once.
+Nothing schedules it.
 
 Steps:
 
@@ -43,7 +47,7 @@ Steps:
    `state/snapshot-metadata.json` only if it can be tied to the slot: compare it
    with the PBF header sequence stored in `state/minute.sequence.state`
    (currently `7398186`) and the timestamp `2026-12-02T18:58:40Z`. If the
-   active database was rebuilt by the CronJob since that file was written, the
+   active database was rebuilt by a repair since that file was written, the
    two disagree — in that case read `db/<slot>/osm_base_version`; if it is empty
    or unparseable, fail with a clear message telling the operator which repair
    path to use (see "Versionless database" below).
@@ -58,6 +62,10 @@ Steps:
    `state/minute.sequence.state` equal to the same number.
 6. Write `state/bootstrap.json` with the slot, sequence, timestamp, catalog
    counts, and the source file used, so later issues can prove what happened.
+7. Assert the reference precondition (#9) before finishing: exactly one planet
+   payload on disk, and `db_sequence <= pbf_sequence` for the slot just seeded.
+   A bootstrap that leaves the database ahead of the reference has created the
+   corruption #9 exists to prevent, and must fail rather than report success.
 
 ### Versionless database
 
@@ -82,7 +90,7 @@ and `dependencies` from the filtered PBF, which is exactly the content of the
 imported database, so they agree by construction as long as the PBF used is the
 one that was imported. Record the PBF's `osmium fileinfo` timestamp and size in
 `bootstrap.json` and refuse to proceed if the PBF on disk is newer than the
-database timestamp by more than one CronJob interval — that means a repair ran
+database timestamp by more than one repair interval — that means a rebuild ran
 after the extract and the operator must say which database is authoritative.
 
 ## Acceptance criteria
@@ -119,7 +127,9 @@ reports the cursor, and only then open the gate.
 
 - Fetching historical diffs for a long outage. If the gap between the database
   timestamp and the replica baseline is large, that is handled by the repair
-  path in 0007, not here.
+  path in #7, not here.
+- Downloading a planet payload. Bootstrap consumes whatever single payload is
+  already on the PVC, or fails with a message naming #7 mode B.
 - Rebuilding the catalog from the database itself. The PBF is the source.
 
 ## Open decisions

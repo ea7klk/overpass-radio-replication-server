@@ -3,7 +3,7 @@
 - Status: proposed
 - Blocked by: —
 - Blocks: #4
-- Risk: medium — wrong behaviour here silently produces an incomplete database
+- Risk: **high** — with no periodic re-filter, a closure bug is permanent
 - Size: small, ~2 files plus tests
 
 ## Why
@@ -34,7 +34,20 @@ Concretely, in `radio_overpass/minute_worker.py`:
 
 Net effect: an existing root gains a reference to an untouched object, the
 catalog records it, nothing fetches it, and Overpass serves a way whose node is
-missing (or, worse, the object stays absent until the next weekly repair).
+missing permanently, because there is no longer any scheduled re-filter to
+re-derive the correct set (#7).
+
+## Why this is now blocking rather than defensive
+
+There used to be a four-hourly full re-filter that repaired any closure gap
+implicitly. That is being removed (#7): the planet PBF is now maintained
+continuously with minute diffs and never rebuilt on a schedule. Nothing
+downstream will ever re-derive the correct object set.
+
+So a closure gap is no longer a temporary inconsistency that the next run fixes.
+It is permanent, and it surfaces as a way whose node is simply absent from the
+database for every query after that point. Issues #1 and #2 are prerequisites for
+enabling the incremental path, not follow-ups.
 
 ## What to build
 
@@ -103,9 +116,13 @@ without it.
 
 ## Open decisions
 
-- If public Overpass is unavailable for a long period, `pending` grows. Default
-  behaviour: keep retrying with the existing backoff in `dependency_worker.run`
-  and expose the backlog count in `state/replica-status.json` (0003/0008).
-  Alternative: a hard gate that stops publishing after N minutes of unresolved
-  closure. Not recommended — it converts a third-party outage into a total
-  replication outage.
+- If the reference PBF is unavailable (repair in progress, #7 mode B deletes it
+  before downloading), `pending` grows. Default behaviour: keep retrying with the
+  existing backoff in `dependency_worker.run` and expose the backlog count in
+  `state/replica-status.json` (#3/#8). Do not stop publishing — the filter only
+  touches diffs and the replica directory, and pausing it widens the outage
+  without protecting anything.
+- Whether `pending` should also be backfilled on a repair. Recommendation: yes —
+  #7 rebuilds the catalog and database from the PBF, which closes every gap by
+  construction, so the repair clears `pending` as a side effect rather than
+  replaying the queue.

@@ -2,7 +2,7 @@
 
 - Status: proposed
 - Blocked by: —
-- Blocks: #4, #5, #6, #8
+- Blocks: #4, #5, #6, #8, #9
 - Risk: low — no serving impact, but everything else keys off these names
 - Size: medium, config plus one pruning function and tests
 
@@ -48,10 +48,18 @@ Add to `docker/replicator/config.json`, `config.example.json`, and
 "dependency_poll_seconds": 30,
 "dependency_query_workers": 4,
 "dependency_query_batch_size": 20,
-"dependency_query_urls": ["https://overpass-api.de/api/interpreter",
-                          "https://overpass.private.coffee/api/interpreter"],
-"osc_inspection_dir": "/srv/overpass-radio/filtered/osc-inspection"
+"osc_inspection_dir": "/srv/overpass-radio/filtered/osc-inspection",
+"reference_pbf": "/srv/overpass-radio/planet/planet.osm.pbf"
 ```
+
+Remove these keys, which exist only for the discarded external-query resolver:
+`overpass_query_url`, `overpass_query_urls`, `overpass_query_timeout`,
+`overpass_query_retries`. Their presence is how a "temporary" fallback gets
+reintroduced later.
+
+`reference_pbf` points at the single maintained payload. `planet_pbf` in the
+existing config already names the same file — keep one name, not two; rename the
+survivor if it reduces confusion.
 
 `db_dir` is deliberately absent from that list: it is per-slot and cannot be a
 single static value once the applier runs in both pods. Resolve it from an
@@ -172,3 +180,9 @@ and the end of the block; do not add a PyYAML dependency).
   PVC adds no value. The catalog and its generation marker go on the `state`
   PVC, which every component already mounts; the catalog is a few MB and the
   state volume is 5 GiB.
+- Single payload rule (#7) and its enforcement (#9) both need to know where the
+  payload lives and what counts as one. Put that answer in this config, not in
+  two places: `reference_pbf` names the file, and `planet_payload_glob` (default
+  `planet.osm.pbf` in the same directory) defines what a competing payload
+  looks like. The planet PVC is 220 GiB and is now required, not optional — it
+  is the only reference the system has.

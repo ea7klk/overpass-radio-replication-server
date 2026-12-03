@@ -1,7 +1,7 @@
 # 0008 — Status command, runbook, and README rewrite
 
 - Status: proposed
-- Blocked by: #3, #5, #7
+- Blocked by: #3, #5, #7, #9
 - Blocks: —
 - Risk: low
 - Size: medium, docs plus one small CLI
@@ -37,21 +37,25 @@ catalog        12483 roots  48211 dependencies  generation 7398953
 replica        7398200..7398953  754 files  34.1 MiB
 applier blue   running (pid 412)
 applier green  running (pid 398)
-repair         none (last 2026-11-30T19:04:00Z, complete)
+reference      planet.osm.pbf  7398953  1 payload  ok
+repair         none (last 2026-11-30T19:04:00Z, mode A, complete)
 ```
 
-Exit codes for a future CronJob or probe:
+Exit codes for a probe (there is no CronJob any more; wrap it in whatever the
+cluster uses for alerting):
 
 - `0` healthy: published within `--max-lag-minutes` (default 30) of upstream,
   both appliers running, no cursor ahead of published;
 - `1` degraded: lag above the threshold, or one slot stalled, or pending
   dependencies older than the threshold;
-- `2` broken: no published cursor, missing catalog, or a cursor ahead of
-  published (the corruption case).
+- `2` broken: no published cursor, missing catalog, a cursor ahead of
+  published, or a reference violation from #9 (payload count != 1, or
+  `db_sequence > pbf_sequence`).
 
 Inputs to read, all already produced by earlier issues:
 
-- `state/replica-status.json` (0003);
+- `state/replica-status.json` (#3);
+- `state/reference-integrity.json` (#9);
 - `state/catalog-generation.json` (0007);
 - `state/applier-<slot>.status` (0005);
 - `state/bootstrap.json` (0006);
@@ -88,17 +92,26 @@ Required sections:
   is not pruning; check `state/replica-status.json` and the filter logs. The
   Planet PVC (160 GB) is the largest consumer and is only needed by the weekly
   repair.
-- **Repair run failed.** Read which step it reached (0007 lists the four
-  failure points). Safe action: re-run. Unsafe: manually flipping `active-slot`.
+- **Repair run failed.** Read which step it reached (#7 lists the failure
+  points). Safe action: re-run the same mode. Unsafe: manually flipping
+  `active-slot`, and unsafe: swapping in a fresh dump without letting mode B
+  catch the reference forward past the database sequence first.
 - **Cutover stuck.** `ready-slot` set but the API pod not activating. Check the
   readiness probe and `state/building-slot`; the standby applier must be
   stopped while it is building.
-- **Public Overpass unavailable.** The dependency queue grows; the filter keeps
-  publishing. Safe: wait. Unsafe: disabling the dependency worker and letting
-  the queue grow silently past a week.
+- **Reference payload missing or behind.** `state/reference-integrity.json`
+  reports `payload_count != 1` or `db_sequence > pbf_sequence`. Safe action:
+  run #7 mode B and let it catch the reference forward. Unsafe: pointing the
+  resolver at public Overpass "just until the repair finishes" — that
+  reintroduces the dependency the design exists to remove, and it bypasses the
+  ordering gate that prevents stale geometry from being written.
+- **Dependency backlog growing.** The resolver queues while the reference is
+  unavailable. Check whether a repair is in progress before treating it as a
+  fault. Safe: wait. Unsafe: editing the queue by hand.
 - **Rollback.** Scale minute-filter and dependencies to 0, set
   `OVERPASS_APPLIER_ENABLED=0` on both API Deployments, restart them, and
-  restore the four-hourly CronJob schedule from git. State files are left in
+  restore the previous CronJob manifest from git and let it run once. State
+  files are left in
   place; a later re-enable resumes from the cursors.
 
 ### README rewrite
@@ -107,9 +120,14 @@ Replace the "Scheduled pipeline" and "Blue/green cutover" sections with the new
 architecture. Keep the persistent volume section, updated with the replica
 directory. Required content:
 
-- one paragraph on the invariants: closure and contiguity;
+- one paragraph on the invariants: closure, contiguity, and reference ordering
+  (`db_sequence <= pbf_sequence`);
 - the data flow (the index file has a version of it);
-- the CronJob as the weekly repair, with its four responsibilities;
+- **repair as an operator action, not a schedule** — there is no CronJob, and
+  the README must not imply one exists;
+- the single-payload rule and what it costs during a refresh (no reference for
+  the duration);
+- that dependency resolution is local and there are no external queries;
 - the manual steps that are now needed (bootstrap, first enable, rehearsal);
 - a "How to check" section pointing at `radio-overpass-status`;
 - the rollback paragraph from the runbook.
@@ -125,8 +143,9 @@ rendered by the public PlantUML server per `docs/plantuml.md`; keep them valid.
   specific line, not a traceback.
 - `docs/runbook.md` covers every section listed, each with a command and a
   safe/unsafe action.
-- README no longer claims a four-hourly rebuild, and every command in it has
-  been run at least once.
+- README no longer claims a four-hourly rebuild or a scheduled repair, and
+  every command in it has been run at least once.
+- The runbook never instructs anyone to fall back to public Overpass.
 - The PlantUML files still render (validate with the public server or a local
   `plantuml` if available).
 
