@@ -1,8 +1,8 @@
 # 0003 — Replica directory contract, pruning, and configuration
 
 - Status: proposed
-- Depends on: nothing
-- Blocks: 0004, 0005, 0006
+- Blocked by: —
+- Blocks: #4, #5, #6, #8
 - Risk: low — no serving impact, but everything else keys off these names
 - Size: medium, config plus one pruning function and tests
 

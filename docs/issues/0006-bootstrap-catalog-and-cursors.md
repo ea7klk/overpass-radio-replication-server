@@ -1,8 +1,8 @@
 # 0006 — Bootstrap catalog, cursors, and the replica baseline
 
 - Status: proposed
-- Depends on: 0003, 0005 (rehearsal result)
-- Blocks: 0004 live, 0007
+- Blocked by: #3, #5
+- Blocks: #4, #7
 - Risk: medium — a wrong cursor either replays weeks of diffs or silently skips
   them
 - Size: medium, one offline job plus tests

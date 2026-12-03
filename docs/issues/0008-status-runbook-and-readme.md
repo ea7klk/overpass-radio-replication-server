@@ -1,8 +1,8 @@
 # 0008 — Status command, runbook, and README rewrite
 
 - Status: proposed
-- Depends on: 0003 (status file), 0005 (applier status), 0007 (repair protocol)
-- Blocks: nothing
+- Blocked by: #3, #5, #7
+- Blocks: —
 - Risk: low
 - Size: medium, docs plus one small CLI
 

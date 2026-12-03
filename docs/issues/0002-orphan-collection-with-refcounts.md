@@ -1,8 +1,8 @@
 # 0002 — Collect orphaned dependencies with refcounts
 
 - Status: proposed
-- Depends on: nothing (but coordinate the state shape with 0001)
-- Blocks: 0004 (an unbounded database eventually breaks the 100 GiB PVC)
+- Blocked by: —
+- Blocks: #4
 - Risk: medium — deleting a live object is a serving bug; deleting nothing is a
   slow leak
 - Size: medium, ~2 files plus tests

@@ -1,8 +1,10 @@
 # 0004 — Deploy the minute filter and dependency worker
 
 - Status: proposed
-- Depends on: 0001, 0002, 0003
-- Blocks: 0007 (the repair protocol assumes the filter is already live)
+- Blocked by: #1, #2, #3, #6
+  (`#6` blocks only the live enablement step; `#4` can be built and deployed
+  with `MINUTE_FILTER_ENABLED=0` beforehand)
+- Blocks: #7
 - Risk: medium — starts writing state that the applier will act on
 - Size: medium, fleet manifests plus a small entrypoint change
 

@@ -110,28 +110,46 @@ Checked with `kubectl` against namespace `overpass-radio` on `spainip-k3s`:
 
 ## Issue graph
 
-Independent, can be done in parallel:
+These are mirrored as native GitHub dependencies (`addBlockedBy`), so the
+"blocked by" list on each issue and the table below are the same graph. If they
+ever disagree, this table is wrong and the issues are right.
 
-- `0001` closure for references gained by existing roots
-- `0002` orphan collection with refcounts
-- `0003` replica contract, pruning, config keys
+| Issue | Blocked by | Blocks |
+| --- | --- | --- |
+| #1 reference closure | — | #4 |
+| #2 orphan collection | — | #4 |
+| #3 replica contract | — | #4, #5, #6, #8 |
+| #4 filter + dependency workers | #1, #2, #3, #6 | #7 |
+| #5 applier sidecar | #3 | #6, #7, #8 |
+| #6 bootstrap | #3, #5 | #4, #7 |
+| #7 CronJob repair | #4, #5, #6 | #8 |
+| #8 status + runbook | #3, #5, #7 | — |
 
-Sequenced:
+Topological order, which is also the merge order:
 
 ```
-0003 ──► 0004 ──► 0006 ──► 0007
-  │        │
-  └──► 0005 (independent of 0004, needs 0003 config + 0006 cursors to run live)
-0001, 0002 land before 0004 is enabled in the cluster.
-0008 after 0004+0005 are live.
+wave 1   #1  #2  #3          independent, parallel
+wave 2   #5                 needs #3
+wave 3   #6                 needs #3, #5
+wave 4   #4                 needs #1, #2, #3, #6
+wave 5   #7                 needs #4, #5, #6
+wave 6   #8                 needs #3, #5, #7
 ```
 
-Recommended order of merge (not of deployment): 0001 → 0002 → 0003 → 0005 →
-0006 → 0004 → 0007 → 0008.
+Two edges are easy to get wrong:
 
-`0005` is the riskiest manifest change because it adds a container to the
-serving pods, but it leaves the `overpass` container untouched. It must be
-rehearsed against `db/staging` before the gate is opened on the active slot.
+- **`#6` blocks `#4`**, but only the live enablement. `#4` can be built and
+  deployed with `MINUTE_FILTER_ENABLED=0` before the baseline exists; it cannot
+  be *closed*, because its acceptance criteria require a bootstrapped catalog
+  and cursor.
+- **`#1` and `#2` are not ordered against each other**, but they share the
+  catalog state shape (`pending` from `#1`, refcounts from `#2`). Land them in
+  either order, in one branch, or coordinate the schema in one comment thread on
+  `#1` before starting `#2`.
+
+`#5` is the riskiest manifest change because it adds a container to the serving
+pods, but it leaves the `overpass` container untouched. It must be rehearsed
+against `db/staging` before the gate is opened on the active slot.
 
 ## Rollout
 

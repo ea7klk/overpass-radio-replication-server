@@ -1,8 +1,8 @@
 # 0007 — Demote the CronJob to a weekly repair and refresh path
 
 - Status: proposed
-- Depends on: 0004, 0005, 0006
-- Blocks: nothing
+- Blocked by: #4, #5, #6
+- Blocks: #8
 - Risk: medium — the cutover protocol changes when a catalog is involved
 - Size: large, touches `scheduled_rebuild.py`, the Overpass entrypoint, and the
   CronJob manifest

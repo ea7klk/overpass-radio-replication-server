@@ -1,8 +1,8 @@
 # 0001 — Close references gained by roots that are already known
 
 - Status: proposed
-- Depends on: nothing
-- Blocks: 0004 (do not enable the minute filter without this)
+- Blocked by: —
+- Blocks: #4
 - Risk: medium — wrong behaviour here silently produces an incomplete database
 - Size: small, ~2 files plus tests
 

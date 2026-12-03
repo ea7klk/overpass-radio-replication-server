@@ -1,8 +1,8 @@
 # 0005 — Run the applier as a sidecar next to the dispatcher
 
 - Status: proposed
-- Depends on: 0003 (config keys, replica path)
-- Blocks: 0006 live validation, 0007
+- Blocked by: #3
+- Blocks: #6, #7, #8
 - Risk: medium — touches the API pods, but not the serving process
 - Size: medium, one shell supervisor rewrite plus manifest changes
 
