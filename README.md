@@ -1,5 +1,21 @@
 # Filtered Overpass rebuild for `communication:amateur_radio*`
 
+> **Retired, 2026-12-06.** This system is no longer deployed. Namespace
+> `overpass-radio`, its four PVCs and the 94 GB planet PBF were deleted, and the
+> Fleet GitRepo that applied `fleet/overpass-radio` was removed from
+> `spainip/infra`.
+>
+> It was replaced by **overpass-nextgen**, which keeps a filtered PostGIS
+> database current from minutely replication rather than rebuilding from a
+> planet dump every four hours, and serves it through an Overpass-conforming
+> shim at `https://overpass-next.ea7klk.es`.
+>
+> **The manifests under `fleet/` are kept as a record and must not be applied.**
+> They would recreate a namespace that no longer exists, a 220 GiB claim, a
+> suspended replica of the old replicator, and an IngressRoute for a hostname
+> that now 404s. Nothing auto-syncs them: with the GitRepo deleted, they are inert
+> files. Read the rest of this document as history, not instructions.
+
 This repository maintains an Overpass database containing only current OSM
 objects with a `communication:amateur_radio*` tag and the referenced nodes,
 ways, and relation members needed to represent them. Imports use

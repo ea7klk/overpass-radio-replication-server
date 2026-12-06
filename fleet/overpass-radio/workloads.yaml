@@ -250,6 +250,10 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
+      # Delete finished Jobs (and their Pods) one hour after completion.
+      # Without this, evicted/failed Pods accumulated to ~12.5k objects during
+      # the 2026-12-03 DiskPressure storm and saturated the apiserver.
+      ttlSecondsAfterFinished: 3600
       template:
         metadata:
           labels:
